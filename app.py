@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 import extras as E
+import inteligencia as IA
 import logica as L
 
 st.set_page_config(page_title="CobraFácil", layout="wide")
@@ -85,9 +86,9 @@ d.metric("Cobrado", f"${sum(p['pagado'] for p in prestamos) / 100:,.2f}")
 e.metric("Interés y recargo ganados (préstamos pagados)",
          f"${sum(p['interes'] + p['recargo'] for p in pagados) / 100:,.2f}")
 
-panel, nuevo, base, gestion, chat, simular, importar = st.tabs(
-    ["Panel", "Nuevo préstamo", "Base de datos", "Editar y abonar", "Asistente",
-     "Simulador", "Importar"])
+panel, nuevo, base, gestion, cobranza, documentos, simular, importar = st.tabs(
+    ["Panel", "Nuevo préstamo", "Base de datos", "Editar y abonar", "Cobranza",
+     "Documentos", "Simulador", "Importar"])
 
 with panel:
     if not prestamos:
@@ -109,7 +110,36 @@ with panel:
         st.subheader("Interés generado por mes del préstamo ($)")
         st.bar_chart(mensual)
 
+        st.subheader("Alerta temprana de mora")
+        alertas = [(p, IA.riesgo(p, prestamos)) for p in prestamos]
+        alertas = sorted([(p, r) for p, r in alertas if r and r["nivel"] != "Bajo"],
+                         key=lambda x: -x[1]["puntos"])
+        if alertas:
+            st.dataframe(pd.DataFrame([{
+                "N°": p["id"], "Prestamista": p["prestamista"], "Riesgo": r["nivel"],
+                "Puntos": r["puntos"], "Vence": p["vence"], "Saldo": p["saldo"] / 100,
+                "Por qué": "; ".join(r["razones"])} for p, r in alertas]), hide_index=True)
+        else:
+            st.success("Ningún préstamo pendiente tiene riesgo alto o medio.")
+        st.caption("Reglas claras que se ajustan con tu historial; no es una predicción exacta.")
+        st.subheader("Atrasos por mes de desembolso (%)")
+        st.bar_chart(pd.DataFrame(IA.cosechas(prestamos)).T["% atrasados"])
+
 with nuevo:
+    with st.expander("Evaluar solicitante antes de aprobar"):
+        e1, e2, e3 = st.columns(3)
+        ev_nombre = e1.text_input("Nombre", key="ev_n")
+        ev_monto = e2.number_input("Cantidad ($)", min_value=0.0, step=10.0, key="ev_m")
+        ev_meses = e3.number_input("Meses", min_value=1, step=1, key="ev_p")
+        if st.button("Evaluar") and ev_nombre.strip() and ev_monto > 0:
+            r = IA.evaluar(ev_nombre, L.centavos(ev_monto), int(ev_meses), prestamos)
+            st.metric("Puntaje", f"{r['puntaje']}/100", r["veredicto"], delta_color="off")
+            for x in r["razones"]:
+                st.write("• " + x)
+            if r["limite"]:
+                st.write(f"Monto sugerido máximo: ${r['limite'] / 100:,.2f}")
+            st.caption("Es una guía basada en su historial con la cooperativa. "
+                       "La decisión final es del oficial de crédito.")
     with st.form("nuevo", clear_on_submit=False):
         nombre = st.text_input("Prestamista")
         tipo = st.radio("Tipo", [1, 2], format_func=TIPOS.get, horizontal=True)
@@ -213,37 +243,6 @@ with gestion:
             L.eliminar(pid)
             hecho("Préstamo eliminado.")
 
-with chat:
-    st.caption("Pregunta con tus palabras: ¿quién debe más?, ¿qué vence esta semana?, "
-               "¿a quién cobro primero?")
-    proveedor = st.selectbox("Cerebro del asistente", ["Gemini", "Ollama", "Sin IA"])
-    modelo = clave = ""
-    if proveedor == "Gemini":
-        modelo = st.text_input("Modelo", "gemini-3.5-flash-lite")
-        archivo_clave = L.CARPETA / "clave_ia.txt"
-        clave = (os.environ.get("GEMINI_API_KEY")
-                 or (archivo_clave.read_text().strip() if archivo_clave.exists() else "")
-                 or st.text_input("Clave de Gemini (aistudio.google.com)", type="password"))
-        st.caption("Solo se envían N° de cliente, saldos, fechas y estados; "
-                   "los nombres se quedan en tu computadora.")
-    elif proveedor == "Ollama":
-        modelo = st.text_input("Modelo", "llama3.2")
-    with st.form("chat", clear_on_submit=True):
-        q = st.text_input("Tu pregunta")
-        enviar = st.form_submit_button("Preguntar")
-    if enviar and q.strip():
-        r = None
-        if proveedor != "Sin IA":
-            try:
-                r = E.ia(q, prestamos, proveedor, modelo, clave) + \
-                    "\n\n*Respuesta de IA: verifica las cifras en la base de datos.*"
-            except Exception:
-                st.warning("No pude usar la IA (clave, internet o modelo). Respondo con reglas.")
-        r = r or E.asistente(q, prestamos)
-        st.session_state.respuesta = r or "No entendí. Prueba con: ¿quiénes deben?"
-    if "respuesta" in st.session_state:
-        st.markdown(st.session_state.respuesta)
-
 with simular:
     monto = st.number_input("Monto a simular ($)", min_value=0.0, value=100.0, step=10.0)
     t_sim = st.radio("Tipo de préstamo", [1, 2], format_func=TIPOS.get)
@@ -283,3 +282,84 @@ with importar:
                              "\n\n".join(errores[:20]))
                 else:
                     hecho(f"Importados: {total}. Repetidos omitidos: {omitidos}.")
+
+
+def clave_gemini():
+    archivo = L.CARPETA / "clave_ia.txt"
+    try:
+        return (os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY")
+                or (archivo.read_text().strip() if archivo.exists() else ""))
+    except Exception:
+        return ""
+
+
+@st.dialog("Asistente", width="large")
+def ventana_asistente():
+    hist = st.session_state.setdefault("hist", [])
+    with st.container(height=330):
+        if not hist:
+            st.caption("Pregúntame lo que quieras sobre tus préstamos: ¿quién debe más?, "
+                       "¿qué vence esta semana?, ¿a quién cobro primero?")
+        for m in hist:
+            with st.chat_message(m["rol"]):
+                st.markdown(m["texto"])
+    with st.form("chat", clear_on_submit=True, border=False):
+        q = st.text_input("Escribe tu pregunta", label_visibility="collapsed",
+                          placeholder="Escribe tu pregunta")
+        enviar = st.form_submit_button("Enviar", type="primary")
+    if enviar and q.strip():
+        r = E.responder(q.strip(), prestamos, hist, clave_gemini())
+        hist += [{"rol": "user", "texto": q.strip(), "raw": q.strip()},
+                 {"rol": "assistant", **r}]
+        st.rerun(scope="fragment")
+    if hist and st.button("Borrar conversación"):
+        hist.clear()
+        st.rerun(scope="fragment")
+
+
+st.markdown("""<style>
+.st-key-boton_ia{position:fixed;bottom:1rem;left:1rem;z-index:1000;width:auto}
+.st-key-boton_ia button{border-radius:2rem;box-shadow:0 2px 8px rgba(0,0,0,.3)}
+</style>""", unsafe_allow_html=True)
+with st.container(key="boton_ia"):
+    if st.button("💬 Preguntar a la IA", type="primary"):
+        ventana_asistente()
+
+with cobranza:
+    acciones = sorted(((p, IA.accion_cobranza(p)) for p in sin_pagar
+                       if p["estado"] in ("Atrasado", "Pendiente")
+                       and (p["estado"] == "Atrasado" or (p["vence"] - date.today()).days <= 7)),
+                      key=lambda x: -x[1]["prioridad"])
+    if not acciones:
+        st.success("Hoy no hay gestiones de cobranza pendientes.")
+    else:
+        st.dataframe(pd.DataFrame([{
+            "N°": p["id"], "Prestamista": p["prestamista"], "Estado": p["estado"],
+            "Días de atraso": a["dias"], "Saldo": p["saldo"] / 100, "Tono": a["tono"],
+            "Canal sugerido": a["canal"]} for p, a in acciones]), hide_index=True)
+        por_cob = {p["id"]: (p, a) for p, a in acciones}
+        elegido = st.selectbox("Preparar mensaje para", list(por_cob),
+                               format_func=lambda i: f"N° {i}: {por_cob[i][0]['prestamista']}")
+        p, a = por_cob[elegido]
+        texto = st.text_area("Mensaje (puedes editarlo)", a["mensaje"], key=f"msg{elegido}")
+        enlace = E.whatsapp(p, texto)
+        if enlace:
+            st.link_button("Abrir en WhatsApp", enlace)
+        else:
+            st.caption("Falta el teléfono: guárdalo en «Editar y abonar» con código de país.")
+
+with documentos:
+    st.caption("Sube la foto o el PDF de una cédula, rol de pagos o factura. La IA extrae los "
+               "datos. El archivo se envía a Google: usa solo documentos que el socio autorizó.")
+    clave_doc = clave_gemini()
+    if not clave_doc:
+        st.info("Esta función necesita la clave de Gemini en Secrets (GEMINI_API_KEY).")
+    archivo_doc = st.file_uploader("Documento", ["jpg", "jpeg", "png", "pdf"], key="doc")
+    if archivo_doc and clave_doc and st.button("Leer documento"):
+        mime = {"pdf": "application/pdf", "png": "image/png"}.get(
+            archivo_doc.name.rsplit(".", 1)[-1].lower(), "image/jpeg")
+        try:
+            st.markdown(E.leer_documento(archivo_doc.getvalue(), mime, clave_doc))
+            st.caption("Verifica los datos contra el documento original.")
+        except Exception:
+            st.error("No pude leer el documento. Revisa la clave, el internet o el archivo.")

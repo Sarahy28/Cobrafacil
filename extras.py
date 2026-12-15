@@ -37,9 +37,9 @@ def recibo(p, abonos):
     return bytes(pdf.output())
 
 
-def whatsapp(p):
+def whatsapp(p, texto=None):
     tel = re.sub(r"\D", "", p["telefono"])
-    texto = (f"Hola {p['prestamista']}, le recordamos que su préstamo N° {p['id']} "
+    texto = texto or (f"Hola {p['prestamista']}, le recordamos que su préstamo N° {p['id']} "
              f"tiene un saldo de {usd(p['saldo'])} y fecha de vencimiento {f(p['vence'])}.")
     return f"https://wa.me/{tel}?text={quote(texto)}" if len(tel) >= 10 else None
 
@@ -163,29 +163,67 @@ def asistente(pregunta, prestamos, hoy=None):
     return None
 
 
-def ia(pregunta, prestamos, proveedor, modelo, clave=""):
+def ia(pregunta, prestamos, proveedor, modelo, clave="", historial=()):
     """IA generativa. Los nombres no salen del programa: se envían como Cliente-N."""
     datos = "\n".join(f"Cliente-{p['id']}; saldo {usd(p['saldo'])}; vence {f(p['vence'])}; "
                        f"{p['estado']}" for p in prestamos)
-    por_cobrar = usd(sum(p["saldo"] for p in prestamos))
     sistema = ("Eres el asistente de una cooperativa de préstamos. Responde en español, "
-               "breve, solo con estos datos y escribe cada cliente exactamente como Cliente-N. "
-               f"Hoy es {f(date.today())}. Total por cobrar: {por_cobrar}.\n{datos}")
+               "breve y claro. Para datos de los préstamos usa solo esta lista y escribe cada "
+               f"cliente exactamente como Cliente-N. Hoy es {f(date.today())}. "
+               f"Total por cobrar: {usd(sum(p['saldo'] for p in prestamos))}.\n{datos}")
+    mensajes = [{"role": h["rol"], "text": h["raw"]} for h in historial[-6:]]
+    mensajes.append({"role": "user", "text": pregunta})
     if proveedor == "Gemini":
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
         cuerpo = {"systemInstruction": {"parts": [{"text": sistema}]},
-                  "contents": [{"role": "user", "parts": [{"text": pregunta}]}]}
+                  "contents": [{"role": "model" if m["role"] == "assistant" else "user",
+                                "parts": [{"text": m["text"]}]} for m in mensajes]}
         cabeceras = {"Content-Type": "application/json", "x-goog-api-key": clave}
     else:
         url = "http://localhost:11434/api/chat"
         cuerpo = {"model": modelo, "stream": False, "messages": [
-            {"role": "system", "content": sistema}, {"role": "user", "content": pregunta}]}
+            {"role": "system", "content": sistema},
+            *({"role": m["role"], "content": m["text"]} for m in mensajes)]}
         cabeceras = {"Content-Type": "application/json"}
     req = urllib.request.Request(url, json.dumps(cuerpo).encode(), cabeceras)
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with urllib.request.urlopen(req, timeout=60) as r:
         datos_r = json.load(r)
-    texto = (datos_r["candidates"][0]["content"]["parts"][0]["text"] if proveedor == "Gemini"
-             else datos_r["message"]["content"])
+    return (datos_r["candidates"][0]["content"]["parts"][0]["text"] if proveedor == "Gemini"
+            else datos_r["message"]["content"])
+
+
+def poner_nombres(texto, prestamos):
     nombres = {p["id"]: p["prestamista"] for p in prestamos}
     return re.sub(r"Cliente-(\d+)", lambda m: f"N° {m[1]} {nombres.get(int(m[1]), '')}".strip(),
                   texto)
+
+
+def responder(pregunta, prestamos, historial, clave=""):
+    """Elige sola la IA disponible: Gemini, luego Ollama local, luego reglas."""
+    intentos = ([("Gemini", "gemini-3.5-flash-lite")] if clave else []) + [("Ollama", "llama3.2")]
+    for proveedor, modelo in intentos:
+        try:
+            raw = ia(pregunta, prestamos, proveedor, modelo, clave, historial)
+            return {"texto": poner_nombres(raw, prestamos), "raw": raw}
+        except Exception:
+            continue
+    r = asistente(pregunta, prestamos) or (
+        "No pude conectar con la IA y no entendí la pregunta. Prueba con: ¿quiénes deben?")
+    return {"texto": r, "raw": r}
+
+
+def leer_documento(datos, mime, clave, modelo="gemini-3.5-flash-lite"):
+    """Gemini lee la foto o PDF de un documento y extrae los datos para la ficha."""
+    import base64
+    pedido = ("Lee este documento de una solicitud de crédito. Devuelve en español una lista "
+              "con: tipo de documento, nombre, número de documento, ingresos o montos, fechas "
+              "y cualquier dato relevante para evaluar un crédito. Si falta algo importante "
+              "o el documento es ilegible, dilo al final. No inventes datos.")
+    cuerpo = {"contents": [{"parts": [
+        {"inline_data": {"mime_type": mime, "data": base64.b64encode(datos).decode()}},
+        {"text": pedido}]}]}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+    req = urllib.request.Request(url, json.dumps(cuerpo).encode(),
+                                 {"Content-Type": "application/json", "x-goog-api-key": clave})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        return json.load(r)["candidates"][0]["content"]["parts"][0]["text"]
